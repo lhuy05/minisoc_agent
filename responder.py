@@ -22,7 +22,11 @@ _NFTABLES_RULE_COMMENT = "mini-soc-managed"
 # ============================================================
 # Block IP bằng nftables
 # ============================================================
-def block_ip(src_ip: str, direction: str = "source") -> tuple[bool, str]:
+def block_ip(
+    src_ip: str,
+    direction: str = "source",
+    send_confirmation: bool = True
+) -> tuple[bool, str]:
     """Block IP nguồn hoặc IP đích trên các chain nftables đã cấu hình."""
     if direction not in ("source", "destination"):
         msg = f"Hướng block không hợp lệ: {direction}"
@@ -72,12 +76,14 @@ def block_ip(src_ip: str, direction: str = "source") -> tuple[bool, str]:
         if not errors:
             msg = f"Đã block {direction_label} {ip_obj} trên chain {', '.join(chains)}"
             write_action_log(action, str(ip_obj), True, msg)
-            _send_telegram_confirm(str(ip_obj), True, msg, direction=direction)
+            if send_confirmation:
+                _send_telegram_confirm(str(ip_obj), True, msg, direction=direction)
             return True, msg
         else:
             msg = f"nftables lỗi ({'; '.join(errors)})"
             write_action_log(action, str(ip_obj), False, msg)
-            _send_telegram_confirm(str(ip_obj), False, msg, direction=direction)
+            if send_confirmation:
+                _send_telegram_confirm(str(ip_obj), False, msg, direction=direction)
             return False, msg
 
     except subprocess.TimeoutExpired:
@@ -92,15 +98,18 @@ def block_ip(src_ip: str, direction: str = "source") -> tuple[bool, str]:
 
 def unblock_ip(src_ip: str, direction: str = "source") -> tuple[bool, str]:
     """Gỡ rule block IP nguồn hoặc IP đích do Mini-SOC tạo."""
-    if direction not in ("source", "destination"):
+    if direction not in ("source", "destination", "both"):
         msg = f"Hướng unblock không hợp lệ: {direction}"
         write_action_log("unblock_ip", src_ip, False, msg)
         return False, msg
 
-    is_destination = direction == "destination"
-    action = "unblock_destination_ip" if is_destination else "unblock_ip"
-    addr_field = "daddr" if is_destination else "saddr"
-    direction_label = "IP đích" if is_destination else "IP nguồn"
+    directions = ("source", "destination") if direction == "both" else (direction,)
+    action = "unblock_destination_ip" if direction == "destination" else "unblock_ip"
+    direction_label = {
+        "source": "IP nguồn",
+        "destination": "IP đích",
+        "both": "IP nguồn và IP đích",
+    }[direction]
 
     try:
         ip_obj = ipaddress.ip_address(src_ip)
@@ -114,63 +123,67 @@ def unblock_ip(src_ip: str, direction: str = "source") -> tuple[bool, str]:
     nft = cfg.get("nftables", {})
     family = nft.get("family", "inet")
     table = nft.get("table", "filter")
-    if is_destination:
-        chains = nft.get("destination_chains") or ["forward"]
-    else:
-        chains = nft.get("chains") or [nft.get("input_chain", "input")]
     addr_family = "ip6" if ip_obj.version == 6 else "ip"
-    rule_pattern = re.compile(
-        rf'^\s*{addr_family}\s+{addr_field}\s+{re.escape(src_ip)}(?:/\d+)?'
-        rf'\s+drop\s+comment\s+"{re.escape(_NFTABLES_RULE_COMMENT)}"'
-        rf'\s+#\s*handle\s+(\d+)\s*$'
-    )
 
     removed = 0
     errors = []
-    for chain in chains:
-        try:
-            listed = subprocess.run(
-                ["sudo", "/usr/sbin/nft", "-a", "list", "chain", family, table, chain],
-                capture_output=True,
-                text=True,
-                timeout=10
-            )
-        except subprocess.TimeoutExpired:
-            errors.append(f"{chain}: nft list timeout")
-            continue
-        except OSError as e:
-            errors.append(f"{chain}: không chạy được nft: {e}")
-            continue
+    for current_direction in directions:
+        is_destination = current_direction == "destination"
+        addr_field = "daddr" if is_destination else "saddr"
+        if is_destination:
+            chains = nft.get("destination_chains") or ["forward"]
+        else:
+            chains = nft.get("chains") or [nft.get("input_chain", "input")]
+        rule_pattern = re.compile(
+            rf'^\s*{addr_family}\s+{addr_field}\s+{re.escape(src_ip)}(?:/\d+)?(?=\s|$)'
+            rf'.*?\bdrop\b.*?\bcomment\s+"{re.escape(_NFTABLES_RULE_COMMENT)}"'
+            rf'.*?#\s*handle\s+(\d+)\s*$'
+        )
 
-        if listed.returncode != 0:
-            errors.append(f"{chain}: {listed.stderr.strip()}")
-            continue
-
-        handles = []
-        for line in listed.stdout.splitlines():
-            match = rule_pattern.match(line)
-            if match:
-                handles.append(match.group(1))
-
-        for handle in handles:
+        for chain in chains:
             try:
-                result = subprocess.run(
-                    ["sudo", "/usr/sbin/nft", "delete", "rule", family, table, chain, "handle", handle],
+                listed = subprocess.run(
+                    ["sudo", "/usr/sbin/nft", "-a", "list", "chain", family, table, chain],
                     capture_output=True,
                     text=True,
                     timeout=10
                 )
             except subprocess.TimeoutExpired:
-                errors.append(f"{chain} handle {handle}: nft delete timeout")
+                errors.append(f"{chain}: nft list timeout")
                 continue
             except OSError as e:
-                errors.append(f"{chain} handle {handle}: không chạy được nft: {e}")
+                errors.append(f"{chain}: không chạy được nft: {e}")
                 continue
 
-            if result.returncode != 0:
-                errors.append(f"{chain} handle {handle}: {result.stderr.strip()}")
-            else:
-                removed += 1
+            if listed.returncode != 0:
+                errors.append(f"{chain}: {listed.stderr.strip()}")
+                continue
+
+            handles = [
+                match.group(1)
+                for line in listed.stdout.splitlines()
+                if (match := rule_pattern.match(line))
+            ]
+
+            for handle in handles:
+                try:
+                    result = subprocess.run(
+                        ["sudo", "/usr/sbin/nft", "delete", "rule", family, table, chain, "handle", handle],
+                        capture_output=True,
+                        text=True,
+                        timeout=10
+                    )
+                except subprocess.TimeoutExpired:
+                    errors.append(f"{chain} handle {handle}: nft delete timeout")
+                    continue
+                except OSError as e:
+                    errors.append(f"{chain} handle {handle}: không chạy được nft: {e}")
+                    continue
+
+                if result.returncode != 0:
+                    errors.append(f"{chain} handle {handle}: {result.stderr.strip()}")
+                else:
+                    removed += 1
 
     if errors:
         msg = f"Không gỡ được đầy đủ rule cho {direction_label} {src_ip}: {'; '.join(errors)}"
@@ -333,7 +346,7 @@ class TelegramResponder:
                 "• `/block <ip>` — Block IP nguồn (có kiểm tra whitelist)\n"
                 "• `/block-src <ip>` — Block IP nguồn\n"
                 "• `/block-dst <ip>` — Chặn traffic đi tới IP đích/C2 trên chain forward\n"
-                "• `/unblock <ip>` — Gỡ các rule block do Mini-SOC tạo\n"
+                "• `/unblock <ip>` — Gỡ các rule block nguồn và đích do Mini-SOC tạo\n"
                 "• `/unblock-src <ip>` — Gỡ rule block IP nguồn\n"
                 "• `/unblock-dst <ip>` — Gỡ rule chặn IP đích/C2\n"
                 "• `/detail [ip hoặc alert_id]` — Xem lịch sử chi tiết từ log\n"
@@ -371,7 +384,7 @@ class TelegramResponder:
             return
 
         unblock_directions = {
-            "/unblock": "source",
+            "/unblock": "both",
             "/unblock-src": "source",
             "/unblock-dst": "destination",
         }

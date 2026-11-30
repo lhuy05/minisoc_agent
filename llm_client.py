@@ -11,7 +11,6 @@ from urllib.parse import urlparse
 from config_loader import load_config
 from tools import (
     check_ip_whitelist,
-    get_active_connections,
     query_detail_logs,
     query_recent_logs,
 )
@@ -24,7 +23,7 @@ Nhiệm vụ của bạn:
 2. Dùng kết quả kiểm tra đã được cung cấp để đưa ra nhận định và đề xuất hành động
 
 Quy tắc bắt buộc:
-- Dữ liệu whitelist, lịch sử alert và kết nối active được lấy từ hệ thống; không tự suy đoán hoặc sửa các dữ liệu này
+- Dữ liệu whitelist và lịch sử alert được lấy từ hệ thống; không tự suy đoán hoặc sửa các dữ liệu này
 - Nếu IP nằm trong whitelist: KHÔNG đề xuất block, chỉ cảnh báo để theo dõi
 - src_ip là IP nguồn của flow; với tiến trình audit outbound, dùng agent.ip làm IP cục bộ và không coi đó mặc định là hacker
 - destination_ip là IP đích/remote/C2 trích từ trường đích hoặc URL nếu có
@@ -33,6 +32,8 @@ Quy tắc bắt buộc:
 - Đề xuất phải bao gồm hành động điều tra/cô lập khi phù hợp: xác nhận tiến trình cha, command line, kết nối con, persistence, lưu bằng chứng/log, quét IOC; chỉ xóa file sau khi thu thập bằng chứng
 - Chỉ trả về JSON hợp lệ, không dùng Markdown/code fence hoặc thêm văn bản ngoài JSON
 - summary tối đa 2 câu; detail tối đa 3 gạch đầu dòng ngắn, không lặp lại toàn bộ lịch sử alert
+- Không tự suy ra IP đích từ agent.ip; agent.ip là endpoint nhận alert, không nhất thiết là IP đích của flow
+- Nếu dữ liệu không có IP đích hoặc không đủ căn cứ, ghi rõ là không có trong alert; không bịa IP hay chi tiết tiến trình
 
 Định dạng output cuối cùng (JSON, không giải thích thêm):
 {
@@ -42,7 +43,6 @@ Quy tắc bắt buộc:
     "severity": "CRITICAL|HIGH|MEDIUM|LOW",
     "mitre_technique": "Txx - Tên kỹ thuật",
     "summary": "Mô tả ngắn gọn tình huống (1-2 câu)",
-    "still_active": true/false/null",
     "is_whitelisted": true/false,
     "recommend_block": true/false,
     "recommendation": "Hành động đề xuất cụ thể",
@@ -66,8 +66,8 @@ def run_agent(alert: dict) -> dict:
     )
 
     src_ip = _extract_source_ip(alert)
+    endpoint_ip = _extract_agent_ip(alert)
     destination_ip = _extract_destination_ip(alert)
-    is_outbound_flow = _is_outbound_alert(alert)
     block_direction, block_target_ip = _get_block_candidate(alert)
     if block_target_ip == "unknown":
         tool_results = {
@@ -84,18 +84,11 @@ def run_agent(alert: dict) -> dict:
                 "last_seen": None,
                 "raw_alerts": []
             },
-            "active_connections": {
-                "ip": block_target_ip,
-                "active_count": 0,
-                "connections": [],
-                "still_active": None
-            },
         }
     else:
         tool_results = {
             "whitelist": check_ip_whitelist(block_target_ip),
             "recent_logs": query_recent_logs(block_target_ip, direction=block_direction),
-            "active_connections": get_active_connections(block_target_ip),
         }
 
     user_message = _build_user_message(
@@ -115,49 +108,77 @@ def run_agent(alert: dict) -> dict:
 
     content = response.choices[0].message.content or ""
     result = _parse_final_output(content, alert)
+    analysis_failed = result.pop("_analysis_failed", False)
     result["src_ip"] = src_ip
+    result["endpoint_ip"] = endpoint_ip
     result["destination_ip"] = destination_ip
     result["block_direction"] = block_direction
     result["block_target_ip"] = block_target_ip
 
     whitelist_result = tool_results["whitelist"]
     is_whitelisted = whitelist_result.get("is_whitelisted")
+    result["whitelist_verified"] = (
+        block_target_ip != "unknown" and isinstance(is_whitelisted, bool)
+    )
     if isinstance(is_whitelisted, bool):
         result["is_whitelisted"] = is_whitelisted
-    else:
+
+    if not isinstance(is_whitelisted, bool):
+        result["is_whitelisted"] = False
         result["recommend_block"] = False
         result["recommendation"] = (
             "Không xác minh được whitelist; cần kiểm tra thủ công trước khi block."
         )
-
-    if result["is_whitelisted"]:
+    elif is_whitelisted:
+        result["is_whitelisted"] = True
         result["recommend_block"] = False
-        result["recommendation"] = "IP mục tiêu nằm trong whitelist; không block, chỉ cảnh báo và theo dõi."
+        target_label = "IP đích" if block_direction == "destination" else "IP nguồn"
+        result["recommendation"] = (
+            f"{target_label} {block_target_ip} nằm trong whitelist; không block. "
+            "Cảnh báo vẫn được ghi nhận để theo dõi."
+        )
+        if analysis_failed:
+            result["summary"] = _fallback_summary(
+                alert,
+                block_target_ip=block_target_ip,
+                block_direction=block_direction,
+                is_whitelisted=True
+            )
     elif block_target_ip == "unknown":
         result["recommend_block"] = False
-        result["still_active"] = None
+        if analysis_failed:
+            result["summary"] = _fallback_summary(alert, is_whitelisted=False)
+            result["recommendation"] = (
+                "Không có IP mục tiêu đủ căn cứ để block; kiểm tra raw alert và máy agent."
+            )
+    elif analysis_failed:
+        result["recommend_block"] = False
+        result["summary"] = _fallback_summary(
+            alert,
+            block_target_ip=block_target_ip,
+            block_direction=block_direction,
+            is_whitelisted=False
+        )
+        result["recommendation"] = (
+            "AI không trả phân tích hợp lệ; không tự động đề xuất block. "
+            "Kiểm tra raw alert trước khi hành động."
+        )
     else:
-        result["recommend_block"] = True
-        if block_direction == "destination":
+        result["is_whitelisted"] = False
+        result["recommend_block"] = result.get("recommend_block") is True
+        if result["recommend_block"] and block_direction == "destination":
             result["recommendation"] = (
                 f"Cách ly máy nạn nhân {src_ip} khỏi mạng; block IP đích/C2 {block_target_ip}; "
                 "ngừng/kiểm soát tiến trình curl hoặc tiến trình cha liên quan; thu thập command line, "
                 "kết nối con, lịch sử thực thi và persistence; quét IOC; chỉ xóa file/artifact "
                 "sau khi lưu bằng chứng và xác minh quy trình ứng phó."
             )
-        else:
+        elif result["recommend_block"]:
             result["recommendation"] = (
                 f"Cách ly máy hoặc endpoint liên quan trước; block IP nguồn {block_target_ip}; "
                 "kiểm tra tiến trình, tài khoản, kết nối con, persistence và log liên quan; "
                 "thu thập bằng chứng trước khi xóa artifact."
             )
-
-    active_result = tool_results["active_connections"]
-    still_active = active_result.get("still_active")
-    if isinstance(still_active, bool):
-        result["still_active"] = still_active
-    else:
-        result["still_active"] = None
 
     return result
 
@@ -182,6 +203,18 @@ def _extract_source_ip(alert: dict) -> str:
                 pass
 
     return "unknown"
+
+
+def _extract_agent_ip(alert: dict) -> str:
+    """Lấy IP của endpoint Wazuh, tách biệt với IP nguồn/đích của flow."""
+    agent = alert.get("agent", {})
+    value = agent.get("ip") if isinstance(agent, dict) else None
+    if not isinstance(value, str):
+        return "unknown"
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        return "unknown"
 
 
 def _extract_destination_ip(alert: dict) -> str:
@@ -271,6 +304,21 @@ def _is_outbound_alert(alert: dict) -> bool:
     ):
         return True
 
+    rule = alert.get("rule", {})
+    description = rule.get("description", "") if isinstance(rule, dict) else ""
+    groups = rule.get("groups", []) if isinstance(rule, dict) else []
+    if not isinstance(groups, (list, tuple)):
+        groups = [groups] if groups else []
+    direction_evidence = " ".join(
+        [str(description or "")] + [str(group) for group in groups]
+    )
+    if re.search(
+        r"\b(outbound|beacon(?:ing)?|command[- ]and[- ]control|c2|data exfiltration|ingress tool transfer)\b",
+        direction_evidence,
+        re.IGNORECASE
+    ):
+        return _extract_destination_ip(alert) != "unknown"
+
     agent_ip = alert.get("agent", {}).get("ip")
     source_ip = (
         data.get("srcip")
@@ -349,8 +397,13 @@ def _parse_final_output(content: str, alert: dict) -> dict:
     if start != -1 and end > start:
         try:
             result = json.loads(content[start:end])
+            if not isinstance(result, dict):
+                result = None
+            if result is None:
+                raise json.JSONDecodeError("Expected a JSON object", content, start)
             # Đảm bảo có đủ trường
             result.setdefault("src_ip", _extract_source_ip(alert))
+            result.setdefault("endpoint_ip", _extract_agent_ip(alert))
             result.setdefault("destination_ip", _extract_destination_ip(alert))
             direction, target_ip = _get_block_candidate(alert)
             result.setdefault("block_direction", direction)
@@ -361,7 +414,6 @@ def _parse_final_output(content: str, alert: dict) -> dict:
             if result["mitre_technique"] in (None, "", "Unknown"):
                 result["mitre_technique"] = _extract_alert_mitre(alert)
             result.setdefault("summary", "Không có tóm tắt")
-            result.setdefault("still_active", False)
             result.setdefault("is_whitelisted", False)
             result.setdefault("recommend_block", False)
             result.setdefault("recommendation", "Theo dõi thêm")
@@ -373,19 +425,59 @@ def _parse_final_output(content: str, alert: dict) -> dict:
     # Fallback to alert metadata when the LLM response is unavailable or invalid.
     return {
         "src_ip": _extract_source_ip(alert),
+        "endpoint_ip": _extract_agent_ip(alert),
         "destination_ip": _extract_destination_ip(alert),
         "block_direction": _get_block_candidate(alert)[0],
         "block_target_ip": _get_block_candidate(alert)[1],
         "attack_type": alert.get("rule", {}).get("description", "Unknown"),
-        "severity": "MEDIUM",
+        "severity": _severity_from_alert(alert),
         "mitre_technique": _extract_alert_mitre(alert),
-        "summary": "AI không phân tích được phản hồi; hiển thị dữ liệu từ rule Wazuh.",
-        "still_active": None,
+        "summary": _fallback_summary(alert, is_whitelisted=False),
         "is_whitelisted": False,
         "recommend_block": False,
         "recommendation": "Kiểm tra thủ công",
-        "detail": content
+        "detail": content,
+        "_analysis_failed": True,
     }
+
+
+def _fallback_summary(
+    alert: dict,
+    block_target_ip: str = "unknown",
+    block_direction: str = "none",
+    is_whitelisted: bool = False
+) -> str:
+    """Tạo tóm tắt dựa trên metadata Wazuh khi phản hồi AI không dùng được."""
+    rule = alert.get("rule", {})
+    description = rule.get("description", "") if isinstance(rule, dict) else ""
+    description = str(description).strip() or "phát hiện bảo mật từ Wazuh"
+    summary = f"Wazuh ghi nhận: {description}."
+
+    if is_whitelisted:
+        target_label = "IP đích" if block_direction == "destination" else "IP nguồn"
+        summary += f" {target_label} {block_target_ip} nằm trong whitelist; không block."
+    elif block_target_ip == "unknown":
+        summary += " Alert chưa cung cấp IP mục tiêu đủ căn cứ để block."
+    else:
+        summary += " Chưa có phân tích AI hợp lệ; cần kiểm tra raw alert trước khi hành động."
+    return summary
+
+
+def _severity_from_alert(alert: dict) -> str:
+    rule = alert.get("rule", {})
+    level = rule.get("level", 0) if isinstance(rule, dict) else 0
+    try:
+        level = int(level)
+    except (TypeError, ValueError):
+        return "MEDIUM"
+
+    if level >= 15:
+        return "CRITICAL"
+    if level >= 12:
+        return "HIGH"
+    if level >= 8:
+        return "MEDIUM"
+    return "LOW"
 
 
 def _extract_alert_mitre(alert: dict) -> str:
@@ -460,7 +552,6 @@ def handle_admin_query(user_text: str) -> dict:
     if target_ip:
         context["whitelist"] = check_ip_whitelist(target_ip)
         context["recent_logs"] = query_recent_logs(target_ip)
-        context["active_connections"] = get_active_connections(target_ip)
         context["detail_history"] = query_detail_logs(target=target_ip, limit=5)
     elif target_id:
         context["detail_history"] = query_detail_logs(target=target_id, limit=5)

@@ -18,6 +18,11 @@ llm:
   max_tokens: 2048
   temperature: 0.2                  # Thấp để output ổn định, ít hallucination
 
+# --- Tự động block theo mức độ cảnh báo Wazuh ---
+auto_block:
+  enabled: true
+  min_wazuh_level: 12               # HIGH/CRITICAL; whitelist và IP hợp lệ vẫn bắt buộc
+
 # --- Telegram (bot_token & chat_id được nạp từ TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID / file .env) ---
 telegram: {}
 

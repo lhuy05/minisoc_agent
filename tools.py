@@ -5,7 +5,6 @@ tools.py — Các tool cho Python gọi để thu thập thêm thông tin
 import ipaddress
 import json
 import re
-import subprocess
 from datetime import datetime, timedelta
 from urllib.parse import urlparse
 
@@ -193,51 +192,7 @@ def check_ip_whitelist(src_ip: str) -> dict:
 
 
 # ============================================================
-# Tool 3: Kiểm tra kết nối active từ IP trên Gateway
-# ============================================================
-def get_active_connections(src_ip: str) -> dict:
-    """
-    Chạy lệnh ss trên Gateway để kiểm tra IP đang tấn công
-    có còn kết nối active không.
-
-    Trả về:
-        {
-            "ip": str,
-            "active_count": int,
-            "connections": list[str],
-            "still_active": bool
-        }
-    """
-    try:
-        result = subprocess.run(
-            ["ss", "-tn", "state", "established"],
-            capture_output=True,
-            text=True,
-            timeout=5
-        )
-        lines = result.stdout.strip().split("\n")
-        ip_pattern = re.compile(rf"(?<![0-9a-fA-F:.]){re.escape(src_ip)}(?![0-9a-fA-F:.])")
-
-        connections = []
-        for line in lines:
-            if ip_pattern.search(line):
-                connections.append(line.strip())
-
-        return {
-            "ip": src_ip,
-            "active_count": len(connections),
-            "connections": connections,
-            "still_active": len(connections) > 0
-        }
-
-    except subprocess.TimeoutExpired:
-        return {"error": "Lệnh ss timeout"}
-    except Exception as e:
-        return {"error": str(e)}
-
-
-# ============================================================
-# Tool 4: Truy vấn lịch sử chi tiết từ agent_detail.log
+# Tool 3: Truy vấn lịch sử chi tiết từ agent_detail.log
 # ============================================================
 def query_detail_logs(target: str = "", limit: int = 5) -> dict:
     """

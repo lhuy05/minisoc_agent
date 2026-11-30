@@ -31,6 +31,18 @@ SEVERITY_COLOR = {
 }
 
 
+def _display_ip(value) -> str:
+    if value in (None, "", "unknown"):
+        return "Không có trong alert"
+    return str(value)
+
+
+def _whitelist_status(result: dict) -> str:
+    if result.get("whitelist_verified") is not True:
+        return "Chưa xác minh"
+    return "Có" if result.get("is_whitelisted") else "Không"
+
+
 # ============================================================
 # 1. In ra console (gọn)
 # ============================================================
@@ -38,29 +50,35 @@ def print_console(result: dict):
     severity = result.get("severity", "MEDIUM")
     color = SEVERITY_COLOR.get(severity, Color.CYAN)
     ts = datetime.now().strftime("%H:%M:%S")
-    still_active = result.get("still_active")
-    active_status = (
-        "⚠ CÒN KẾT NỐI" if still_active is True
-        else "Không" if still_active is False
-        else "Chưa kiểm tra"
-    )
 
     print(f"\n{color}{Color.BOLD}{'='*55}{Color.RESET}")
     print(f"{color}{Color.BOLD}[{ts}] CẢNH BÁO AN NINH — {severity}{Color.RESET}")
     print(f"{color}{'='*55}{Color.RESET}")
-    print(f"  IP nguồn   : {Color.BOLD}{result.get('src_ip', 'N/A')}{Color.RESET}")
-    print(f"  IP đích/C2    : {result.get('destination_ip', 'unknown')}")
+    print(f"  IP nguồn   : {Color.BOLD}{_display_ip(result.get('src_ip'))}{Color.RESET}")
+    endpoint_ip = result.get("endpoint_ip")
+    if endpoint_ip not in (None, "", "unknown"):
+        print(f"  Máy/agent  : {_display_ip(endpoint_ip)}")
+    print(f"  IP đích    : {_display_ip(result.get('destination_ip'))}")
     print(f"  Tấn công   : {result.get('attack_type', 'N/A')}")
     print(f"  MITRE      : {result.get('mitre_technique', 'N/A')}")
-    print(f"  Còn active : {active_status}")
-    print(f"  Mục tiêu block trong whitelist: {'Có' if result.get('is_whitelisted') else 'Không'}")
+    print(f"  IP mục tiêu trong whitelist: {_whitelist_status(result)}")
     print(f"\n  {Color.BOLD}Tóm tắt:{Color.RESET} {result.get('summary', '')}")
     print(f"\n  {Color.BOLD}Đề xuất:{Color.RESET} {result.get('recommendation', '')}")
 
-    if result.get("recommend_block"):
+    if result.get("auto_block_attempted"):
+        direction = result.get("block_direction", "source")
+        target_ip = result.get("block_target_ip", "unknown")
+        target_label = "IP đích" if direction == "destination" else "IP nguồn"
+        status = "THÀNH CÔNG" if result.get("auto_block_success") else "THẤT BẠI"
+        print(
+            f"\n  {Color.RED}{Color.BOLD}→ TỰ ĐỘNG BLOCK {status}: "
+            f"{target_label} {target_ip}{Color.RESET}"
+        )
+        print(f"  Kết quả: {result.get('auto_block_message', '')}")
+    elif result.get("recommend_block"):
         direction = result.get("block_direction", "source")
         target_ip = result.get("block_target_ip", result.get("src_ip", "unknown"))
-        target_label = "IP đích/C2" if direction == "destination" else "IP nguồn"
+        target_label = "IP đích" if direction == "destination" else "IP nguồn"
         print(
             f"\n  {Color.RED}{Color.BOLD}→ AGENT ĐỀ XUẤT BLOCK "
             f"{target_label} {target_ip}{Color.RESET}"
@@ -117,40 +135,51 @@ def send_telegram(result: dict):
     severity = result.get("severity", "MEDIUM")
     src_ip = result.get("src_ip", "N/A")
     destination_ip = result.get("destination_ip", "unknown")
+    endpoint_ip = result.get("endpoint_ip")
     block_direction = result.get("block_direction", "none")
     block_target_ip = result.get("block_target_ip", "unknown")
-    still_active = result.get("still_active")
-    active_status = (
-        "⚠ CÒN KẾT NỐI" if still_active is True
-        else "Không" if still_active is False
-        else "Chưa kiểm tra"
-    )
+    auto_block_attempted = result.get("auto_block_attempted", False)
+    auto_block_success = result.get("auto_block_success", False)
 
     # Icon theo severity
     icon = {"CRITICAL": "🔴", "HIGH": "🟠", "MEDIUM": "🟡", "LOW": "🟢"}.get(severity, "⚪")
+    endpoint_line = (
+        f"🖥 <b>Máy/agent:</b> <code>{escape(_display_ip(endpoint_ip))}</code>\n"
+        if endpoint_ip not in (None, "", "unknown")
+        else ""
+    )
+    auto_block_line = (
+        f"🤖 <b>Tự động block:</b> "
+        f"{'Thành công' if auto_block_success else 'Thất bại'} — "
+        f"{escape(str(result.get('auto_block_message', '')))}\n"
+        if auto_block_attempted else ""
+    )
 
     text = (
         f"{icon} <b>CẢNH BÁO AN NINH — {escape(str(severity))}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🌐 <b>IP nguồn:</b> <code>{escape(str(src_ip))}</code>\n"
-        f"🎯 <b>IP đích/C2:</b> <code>{escape(str(destination_ip))}</code>\n"
+        f"🌐 <b>IP nguồn:</b> <code>{escape(_display_ip(src_ip))}</code>\n"
+        f"{endpoint_line}"
+        f"🎯 <b>IP đích:</b> <code>{escape(_display_ip(destination_ip))}</code>\n"
         f"⚔️ <b>Tấn công:</b> {escape(str(result.get('attack_type', 'N/A')))}\n"
         f"🎯 <b>MITRE:</b> {escape(str(result.get('mitre_technique', 'N/A')))}\n"
-        f"🔌 <b>Còn active:</b> {escape(active_status)}\n"
+        f"🛡 <b>IP mục tiêu trong whitelist:</b> {escape(_whitelist_status(result))}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"📋 <b>Tóm tắt:</b> {escape(str(result.get('summary', '')))}\n\n"
-        f"💡 <b>Đề xuất:</b> {escape(str(result.get('recommendation', '')))}"
+        + auto_block_line
+        + f"💡 <b>Đề xuất:</b> {escape(str(result.get('recommendation', '')))}"
     )
 
     # Only offer a block action for a validated target and explicit direction.
     if (
         result.get("recommend_block")
         and not result.get("is_whitelisted")
+        and not auto_block_success
         and block_direction in ("source", "destination")
         and block_target_ip not in ("", "unknown", None)
     ):
         is_destination = block_direction == "destination"
-        block_label = "IP ĐÍCH/C2" if is_destination else "IP NGUỒN"
+        block_label = "IP ĐÍCH" if is_destination else "IP NGUỒN"
         block_callback = "block-dst" if is_destination else "block-src"
         keyboard = {
             "inline_keyboard": [[

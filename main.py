@@ -2,6 +2,7 @@
 main.py — Vòng lặp chính: tail alerts.json realtime, lọc, gửi Agent xử lý
 """
 
+import ipaddress
 import json
 import os
 import sys
@@ -13,7 +14,7 @@ from datetime import datetime
 from config_loader import load_config
 from llm_client import _extract_source_ip, run_agent
 from notifier import notify_all
-from responder import TelegramResponder
+from responder import TelegramResponder, block_ip
 
 
 # ============================================================
@@ -100,6 +101,35 @@ def _alert_category(alert: dict) -> str:
     return f"rule:{rule.get('id', '')}"
 
 
+def _should_auto_block(alert: dict, result: dict, policy: dict) -> bool:
+    if not policy.get("enabled", False):
+        return False
+
+    rule = alert.get("rule", {})
+    try:
+        level = int(rule.get("level", 0))
+        minimum_level = int(policy.get("min_wazuh_level", 12))
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+    if level < minimum_level:
+        return False
+    if result.get("whitelist_verified") is not True:
+        return False
+    if result.get("is_whitelisted") is not False:
+        return False
+    if result.get("block_direction") not in ("source", "destination"):
+        return False
+
+    target_ip = result.get("block_target_ip")
+    try:
+        ipaddress.ip_address(target_ip)
+    except (TypeError, ValueError):
+        return False
+
+    return True
+
+
 # ============================================================
 # Tail file realtime
 # ============================================================
@@ -163,7 +193,8 @@ def process_alert(
     dedup: AlertDeduplicator,
     cooldown: AlertCooldown,
     ignore_rules: set[str],
-    ignore_groups: set[str]
+    ignore_groups: set[str],
+    auto_block_policy: dict | None = None
 ):
     """
     Kiểm tra level, rule bỏ qua, dedup, cooldown theo IP, rồi chạy Agent nếu hợp lệ.
@@ -208,6 +239,30 @@ def process_alert(
     def _run():
         try:
             result = run_agent(alert)
+            if _should_auto_block(alert, result, auto_block_policy or {}):
+                direction = result["block_direction"]
+                target_ip = str(ipaddress.ip_address(result["block_target_ip"]))
+                label = "IP đích" if direction == "destination" else "IP nguồn"
+                result["recommend_block"] = True
+                result["auto_block_attempted"] = True
+                success, message = block_ip(
+                    target_ip,
+                    direction=direction,
+                    send_confirmation=False
+                )
+                result["auto_block_success"] = success
+                result["auto_block_message"] = message
+                if success:
+                    command = "/unblock-dst" if direction == "destination" else "/unblock-src"
+                    result["recommendation"] = (
+                        f"Đã tự động block {label} {target_ip} theo chính sách Wazuh level cao. "
+                        f"Gỡ block bằng Telegram: {command} {target_ip}"
+                    )
+                else:
+                    result["recommendation"] = (
+                        f"Tự động block {label} {target_ip} thất bại: {message}. "
+                        "Kiểm tra lỗi và có thể thử block thủ công qua Telegram."
+                    )
             notify_all(result, alert)
         except Exception as e:
             print(f"[Agent] Lỗi xử lý alert: {e}")
@@ -226,6 +281,17 @@ def main():
     cooldown_seconds = int(cfg["wazuh"].get("cooldown_seconds", 300))
     ignore_rules = set(str(r) for r in cfg["wazuh"].get("ignore_rules", []))
     ignore_groups = set(str(g).lower() for g in cfg["wazuh"].get("ignore_groups", []))
+    auto_block_policy = cfg.get("auto_block", {})
+    if not isinstance(auto_block_policy, dict):
+        raise ValueError("config auto_block phải là một object/map")
+    if auto_block_policy.get("enabled", False):
+        try:
+            auto_block_min_level = int(auto_block_policy.get("min_wazuh_level", 12))
+        except (TypeError, ValueError) as e:
+            raise ValueError("auto_block.min_wazuh_level phải là số nguyên") from e
+        if not 0 <= auto_block_min_level <= 15:
+            raise ValueError("auto_block.min_wazuh_level phải nằm trong khoảng 0-15")
+        auto_block_policy["min_wazuh_level"] = auto_block_min_level
 
     # Kiểm tra file tồn tại
     if not os.path.exists(alerts_file):
@@ -238,6 +304,13 @@ def main():
     print(f"  File alerts : {alerts_file}")
     print(f"  Min level   : {min_level}")
     print(f"  Cooldown    : {cooldown_seconds}s / IP + nhóm sự kiện")
+    if auto_block_policy.get("enabled", False):
+        print(
+            "  Auto-block  : Bật, Wazuh level >= "
+            f"{auto_block_policy['min_wazuh_level']} + IP hợp lệ, không whitelist"
+        )
+    else:
+        print("  Auto-block  : Tắt")
     if ignore_rules:
         print(f"  Ignore rules: {', '.join(sorted(ignore_rules))}")
     if ignore_groups:
@@ -273,7 +346,15 @@ def main():
             for line in lines:
                 try:
                     alert = json.loads(line)
-                    process_alert(alert, min_level, dedup, cooldown, ignore_rules, ignore_groups)
+                    process_alert(
+                        alert,
+                        min_level,
+                        dedup,
+                        cooldown,
+                        ignore_rules,
+                        ignore_groups,
+                        auto_block_policy
+                    )
                 except json.JSONDecodeError:
                     continue
 
