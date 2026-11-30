@@ -29,6 +29,8 @@ Quy tắc bắt buộc:
 - src_ip là IP nguồn của flow; với tiến trình audit outbound, dùng agent.ip làm IP cục bộ và không coi đó mặc định là hacker
 - destination_ip là IP đích/remote/C2 trích từ trường đích hoặc URL nếu có
 - Đề xuất block chỉ áp dụng cho BLOCK TARGET IP và BLOCK DIRECTION được cung cấp; không đổi hướng hoặc thay IP mục tiêu
+- Với outbound beacon/C2, thường ưu tiên block IP đích/C2 và cách ly máy nạn nhân; không coi IP máy nạn nhân là hacker hoặc mục tiêu block mặc định
+- Đề xuất phải bao gồm hành động điều tra/cô lập khi phù hợp: xác nhận tiến trình cha, command line, kết nối con, persistence, lưu bằng chứng/log, quét IOC; chỉ xóa file sau khi thu thập bằng chứng
 - Chỉ trả về JSON hợp lệ, không dùng Markdown/code fence hoặc thêm văn bản ngoài JSON
 - summary tối đa 2 câu; detail tối đa 3 gạch đầu dòng ngắn, không lặp lại toàn bộ lịch sử alert
 
@@ -93,11 +95,7 @@ def run_agent(alert: dict) -> dict:
         tool_results = {
             "whitelist": check_ip_whitelist(block_target_ip),
             "recent_logs": query_recent_logs(block_target_ip, direction=block_direction),
-            "active_connections": (
-                {"ip": block_target_ip, "active_count": 0, "connections": [], "still_active": None}
-                if is_outbound_flow
-                else get_active_connections(block_target_ip)
-            ),
+            "active_connections": get_active_connections(block_target_ip),
         }
 
     user_message = _build_user_message(
@@ -138,6 +136,21 @@ def run_agent(alert: dict) -> dict:
     elif block_target_ip == "unknown":
         result["recommend_block"] = False
         result["still_active"] = None
+    else:
+        result["recommend_block"] = True
+        if block_direction == "destination":
+            result["recommendation"] = (
+                f"Cách ly máy nạn nhân {src_ip} khỏi mạng; block IP đích/C2 {block_target_ip}; "
+                "ngừng/kiểm soát tiến trình curl hoặc tiến trình cha liên quan; thu thập command line, "
+                "kết nối con, lịch sử thực thi và persistence; quét IOC; chỉ xóa file/artifact "
+                "sau khi lưu bằng chứng và xác minh quy trình ứng phó."
+            )
+        else:
+            result["recommendation"] = (
+                f"Cách ly máy hoặc endpoint liên quan trước; block IP nguồn {block_target_ip}; "
+                "kiểm tra tiến trình, tài khoản, kết nối con, persistence và log liên quan; "
+                "thu thập bằng chứng trước khi xóa artifact."
+            )
 
     active_result = tool_results["active_connections"]
     still_active = active_result.get("still_active")
@@ -192,6 +205,26 @@ def _extract_destination_ip(alert: dict) -> str:
     if values and isinstance(full_log, str):
         values.append(full_log)
 
+    def collect_strings(value):
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, dict):
+            for nested in value.values():
+                yield from collect_strings(nested)
+        elif isinstance(value, list):
+            for nested in value:
+                yield from collect_strings(nested)
+
+    values.extend(collect_strings(data))
+
+    source_ip = (
+        data.get("srcip")
+        or data.get("src_ip")
+        or alert.get("src_ip")
+    )
+    agent_ip = alert.get("agent", {}).get("ip")
+    excluded = {source_ip, agent_ip, "127.0.0.1", "localhost"}
+
     for value in values:
         if not isinstance(value, str):
             continue
@@ -202,9 +235,23 @@ def _extract_destination_ip(alert: dict) -> str:
                 continue
             if hostname:
                 try:
-                    return str(ipaddress.ip_address(hostname))
+                    ip = str(ipaddress.ip_address(hostname))
+                    if ip not in excluded:
+                        return ip
                 except ValueError:
                     continue
+
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        for match in re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b", value):
+            candidate = match.rsplit(":", 1)[0] if ":" in match else match
+            try:
+                ip = str(ipaddress.ip_address(candidate))
+                if ip not in excluded:
+                    return ip
+            except ValueError:
+                continue
 
     return "unknown"
 
