@@ -14,7 +14,7 @@ Hệ thống Mini-SOC tự động theo dõi cảnh báo từ **Wazuh** (`alerts
        │ (2. Python kiểm tra whitelist, gọi AI và áp dụng policy auto-block)
        ▼
     tools.py (check_ip_whitelist, query_recent_logs, query_detail_logs)
-       │ (3. Đóng gói dữ liệu gửi LLM phân tích + hậu kiểm an toàn)
+       │ (3. LLM chủ động gọi tool tra cứu chỉ đọc, Python hậu kiểm an toàn)
        ▼
   llm_client.py
        │ (4. Xuất kết quả)
@@ -33,7 +33,7 @@ Hệ thống Mini-SOC tự động theo dõi cảnh báo từ **Wazuh** (`alerts
 | :--- | :--- |
 | `main.py` | Theo dõi `alerts.json`, lọc/deduplicate alert và tự block khi thỏa policy `auto_block`. |
 | `tools.py` | Các hàm kiểm tra hệ thống: kiểm tra whitelist/CIDR (`check_ip_whitelist`), truy vấn log gần đây (`query_recent_logs`) và đọc lịch sử chi tiết (`query_detail_logs`). |
-| `llm_client.py` | Trích xuất IP nguồn, chạy các hàm trong `tools.py`, gửi dữ liệu cho LLM phân tích (`run_agent`) và xử lý câu hỏi/yêu cầu từ admin qua Telegram (`handle_admin_query`). |
+| `llm_client.py` | Trích xuất IP nguồn, cung cấp vòng function-calling tối đa 3 lần gọi tool chỉ đọc cho mỗi lượt, phân tích alert (`run_agent`) và xử lý câu hỏi/yêu cầu từ admin qua Telegram (`handle_admin_query`). LLM không có tool thực thi block. |
 | `notifier.py` | In cảnh báo ra console, ghi log chi tiết JSON (`agent_detail.log`) và gửi thông báo kèm nút bấm tương tác về Telegram. |
 | `responder.py` | Lắng nghe lệnh Telegram, thực thi block/unblock IP bằng `nftables` và ghi log hành động (`agent_actions.log`). |
 | `config_loader.py` | Đọc `config.yaml` và tự động nạp các secret từ file `.env` / biến môi trường. |
@@ -78,6 +78,7 @@ Chỉnh sửa các thông số phù hợp với hệ thống của bạn trong `
 - `llm`: `base_url`, `model`, `max_tokens`, `temperature` (hỗ trợ DeepSeek hoặc bất kỳ endpoint tương thích OpenAI nào).
 - `auto_block.enabled`: Bật/tắt tự động block.
 - `auto_block.min_wazuh_level`: Ngưỡng Wazuh để tự block (mặc định `12`, tương ứng HIGH/CRITICAL).
+- `auto_block.auth_failure_min_level`: Ngưỡng riêng cho alert đăng nhập thất bại/brute-force (mặc định `10`); IP nguồn hợp lệ, không nằm trong whitelist và được AI xác minh sẽ được block ngay sau khi phân tích alert. Các nhóm alert khác vẫn dùng `min_wazuh_level`.
 - `whitelist`: Danh sách IP hoặc subnet CIDR (ví dụ `192.168.1.0/24`) không bao giờ bị chặn.
 - `logging`: Đường dẫn `detail_log` và `action_log`.
 - `nftables`: Cấu hình bảng/chain `nftables`.
@@ -93,7 +94,7 @@ python3 main.py
 Khi khởi động thành công, hệ thống sẽ:
 1. Bắt đầu theo dõi các alert mới ghi vào `alerts.json`.
 2. Bật luồng lắng nghe lệnh và nút bấm từ Telegram.
-3. Tự block alert đạt `auto_block.min_wazuh_level` khi xác minh whitelist thành công, IP mục tiêu hợp lệ và không nằm trong whitelist. Rule được giữ đến khi admin unblock.
+3. Tự block alert đạt ngưỡng tương ứng (`auth_failure_min_level` cho đăng nhập thất bại, `min_wazuh_level` cho alert khác) khi xác minh whitelist thành công, IP mục tiêu hợp lệ và không nằm trong whitelist. Rule được giữ đến khi admin unblock.
 
 ---
 

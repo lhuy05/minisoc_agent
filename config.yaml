@@ -22,6 +22,7 @@ llm:
 auto_block:
   enabled: true
   min_wazuh_level: 12               # HIGH/CRITICAL; whitelist và IP hợp lệ vẫn bắt buộc
+  auth_failure_min_level: 10        # Tự block alert brute-force trước khi có đăng nhập thành công
 
 # --- Telegram (bot_token & chat_id được nạp từ TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID / file .env) ---
 telegram: {}

@@ -108,11 +108,21 @@ def _should_auto_block(alert: dict, result: dict, policy: dict) -> bool:
     rule = alert.get("rule", {})
     try:
         level = int(rule.get("level", 0))
-        minimum_level = int(policy.get("min_wazuh_level", 12))
+        default_minimum_level = int(policy.get("min_wazuh_level", 12))
+        minimum_level = int(
+            policy.get(
+                "auth_failure_min_level",
+                default_minimum_level,
+            )
+            if _alert_category(alert) == "authentication-failure"
+            else default_minimum_level
+        )
     except (AttributeError, TypeError, ValueError):
         return False
 
     if level < minimum_level:
+        return False
+    if result.get("recommend_block") is not True:
         return False
     if result.get("whitelist_verified") is not True:
         return False
@@ -292,6 +302,19 @@ def main():
         if not 0 <= auto_block_min_level <= 15:
             raise ValueError("auto_block.min_wazuh_level phải nằm trong khoảng 0-15")
         auto_block_policy["min_wazuh_level"] = auto_block_min_level
+        try:
+            auth_failure_min_level = int(
+                auto_block_policy.get("auth_failure_min_level", auto_block_min_level)
+            )
+        except (TypeError, ValueError) as e:
+            raise ValueError(
+                "auto_block.auth_failure_min_level phải là số nguyên"
+            ) from e
+        if not 0 <= auth_failure_min_level <= 15:
+            raise ValueError(
+                "auto_block.auth_failure_min_level phải nằm trong khoảng 0-15"
+            )
+        auto_block_policy["auth_failure_min_level"] = auth_failure_min_level
 
     # Kiểm tra file tồn tại
     if not os.path.exists(alerts_file):
@@ -308,6 +331,10 @@ def main():
         print(
             "  Auto-block  : Bật, Wazuh level >= "
             f"{auto_block_policy['min_wazuh_level']} + IP hợp lệ, không whitelist"
+        )
+        print(
+            "  Auth block  : Wazuh level >= "
+            f"{auto_block_policy['auth_failure_min_level']}"
         )
     else:
         print("  Auto-block  : Tắt")
