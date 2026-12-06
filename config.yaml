@@ -38,6 +38,12 @@ logging:
   detail_log: "/var/log/mini-soc/agent_detail.log"
   action_log: "/var/log/mini-soc/agent_actions.log"
 
+# --- SSH để chạy lệnh đọc-only trên máy agent ---
+ssh:
+  key_path: "/home/soc/.ssh/mini_soc_key"   # SSH private key dành riêng cho Mini-SOC (quyền tối thiểu)
+  user: "soc-agent"                           # User SSH trên máy agent
+  timeout: 15                                 # Timeout tính bằng giây
+
 # --- nftables ---
 nftables:
   family: "inet"

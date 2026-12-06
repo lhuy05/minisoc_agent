@@ -33,7 +33,7 @@ Hệ thống Mini-SOC tự động theo dõi cảnh báo từ **Wazuh** (`alerts
 | :--- | :--- |
 | `main.py` | Theo dõi `alerts.json`, lọc/deduplicate alert và tự block khi thỏa policy `auto_block`. |
 | `tools.py` | Các hàm kiểm tra hệ thống: kiểm tra whitelist/CIDR (`check_ip_whitelist`), truy vấn log gần đây (`query_recent_logs`) và đọc lịch sử chi tiết (`query_detail_logs`). |
-| `llm_client.py` | Trích xuất IP nguồn, cung cấp vòng function-calling tối đa 3 lần gọi tool chỉ đọc cho mỗi lượt, phân tích alert (`run_agent`) và xử lý câu hỏi/yêu cầu từ admin qua Telegram (`handle_admin_query`). LLM không có tool thực thi block. |
+| `llm_client.py` | Trích xuất IP nguồn, cung cấp vòng function-calling tối đa 10 lần gọi tool chỉ đọc cho mỗi lượt, phân tích alert (`run_agent`) và xử lý câu hỏi/yêu cầu từ admin qua Telegram (`handle_admin_query`). LLM không có tool thực thi block. |
 | `notifier.py` | In cảnh báo ra console, ghi log chi tiết JSON (`agent_detail.log`) và gửi thông báo kèm nút bấm tương tác về Telegram. |
 | `responder.py` | Lắng nghe lệnh Telegram, thực thi block/unblock IP bằng `nftables` và ghi log hành động (`agent_actions.log`). |
 | `config_loader.py` | Đọc `config.yaml` và tự động nạp các secret từ file `.env` / biến môi trường. |

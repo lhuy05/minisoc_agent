@@ -5,10 +5,128 @@ tools.py — Các tool cho Python gọi để thu thập thêm thông tin
 import ipaddress
 import json
 import re
+import subprocess
 from datetime import datetime, timedelta
 from urllib.parse import urlparse
 
 from config_loader import load_config
+
+
+# ============================================================
+# Tool 4: Chạy lệnh đọc-only trên máy agent qua SSH
+# ============================================================
+
+# Danh sách lệnh được phép — AI chỉ được chọn từ đây, không tự compose lệnh tùy ý
+_SSH_ALLOWED_COMMANDS = {
+    "ps_full":       "ps aux --sort=-%cpu",
+    "ps_new":        "ps aux --sort=-etimes | head -30",
+    "netstat":       "ss -tnp",
+    "netstat_all":   "ss -tnap",
+    "who":           "who",
+    "last_logins":   "last -n 20",
+    "tmp_files":     "find /tmp /var/tmp /dev/shm -maxdepth 3 -ls 2>/dev/null | head -40",
+    "crontabs":      "for u in $(cut -f1 -d: /etc/passwd); do ct=$(crontab -l -u $u 2>/dev/null); [ -n \"$ct\" ] && echo \"=== $u ===\"  && echo \"$ct\"; done; ls -la /etc/cron* /var/spool/cron 2>/dev/null",
+    "listening_ports": "ss -tlnp",
+    "logged_users":  "w",
+    "process_tree":  "ps axjf 2>/dev/null | head -60",
+    "recent_auth":   "tail -n 50 /var/log/auth.log 2>/dev/null || tail -n 50 /var/log/secure 2>/dev/null",
+    "startup_items": "ls -la /etc/init.d/ /etc/systemd/system/ 2>/dev/null | head -50",
+}
+
+
+def run_remote_command(agent_ip: str, command_key: str, pid: str = "") -> dict:
+    """
+    Chạy lệnh đọc-only trên máy agent qua SSH.
+
+    Tham số:
+        agent_ip   : IP máy cần kiểm tra (phải là IP hợp lệ)
+        command_key: Tên lệnh trong _SSH_ALLOWED_COMMANDS, hoặc 'pid_detail'
+        pid        : PID (chỉ dùng khi command_key = 'pid_detail')
+
+    Trả về:
+        {
+            "agent_ip": str,
+            "command_key": str,
+            "output": str
+        }
+        hoặc {"error": str} nếu thất bại.
+    """
+    # Xác thực IP
+    try:
+        agent_ip = str(ipaddress.ip_address(agent_ip))
+    except ValueError:
+        return {"error": f"IP không hợp lệ: {agent_ip}"}
+
+    # Lệnh pid_detail — cần pid là số nguyên hợp lệ
+    if command_key == "pid_detail":
+        if not pid or not re.fullmatch(r"\d{1,7}", str(pid)):
+            return {"error": "pid_detail yêu cầu tham số pid là số nguyên hợp lệ (tối đa 7 chữ số)"}
+        pid = str(pid)
+        cmd_str = (
+            f"echo '=== cmdline ===' && tr '\\0' ' ' < /proc/{pid}/cmdline 2>/dev/null; "
+            f"echo && echo '=== exe ===' && ls -la /proc/{pid}/exe 2>/dev/null; "
+            f"echo && echo '=== fd count ===' && ls /proc/{pid}/fd 2>/dev/null | wc -l; "
+            f"echo && echo '=== status ===' && cat /proc/{pid}/status 2>/dev/null | head -20"
+        )
+    else:
+        if command_key not in _SSH_ALLOWED_COMMANDS:
+            allowed = ", ".join(sorted(_SSH_ALLOWED_COMMANDS.keys())) + ", pid_detail"
+            return {"error": f"Lệnh không được phép: '{command_key}'. Các lệnh hợp lệ: {allowed}"}
+        cmd_str = _SSH_ALLOWED_COMMANDS[command_key]
+
+    cfg = load_config()
+    ssh_cfg = cfg.get("ssh", {})
+    key_path = ssh_cfg.get("key_path", "")
+    ssh_user = ssh_cfg.get("user", "root")
+    timeout = int(ssh_cfg.get("timeout", 15))
+
+    if not key_path:
+        return {"error": "Chưa cấu hình ssh.key_path trong config.yaml"}
+
+    ssh_cmd = [
+        "ssh",
+        "-i", key_path,
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "ConnectTimeout=10",
+        "-o", "BatchMode=yes",
+        f"{ssh_user}@{agent_ip}",
+        cmd_str,
+    ]
+
+    try:
+        result = subprocess.run(
+            ssh_cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        output = result.stdout.strip()
+        stderr = result.stderr.strip()
+
+        if result.returncode != 0 and not output:
+            return {
+                "agent_ip": agent_ip,
+                "command_key": command_key,
+                "output": "",
+                "error": stderr or f"SSH thoát với mã lỗi {result.returncode}",
+            }
+
+        return {
+            "agent_ip": agent_ip,
+            "command_key": command_key,
+            "output": output[:8000],  # Giới hạn kích thước trả về cho LLM
+        }
+
+    except subprocess.TimeoutExpired:
+        return {
+            "agent_ip": agent_ip,
+            "command_key": command_key,
+            "error": f"SSH timeout sau {timeout}s — máy có thể không phản hồi",
+        }
+    except FileNotFoundError:
+        return {"error": "Không tìm thấy lệnh ssh trên hệ thống"}
+    except Exception as e:
+        return {"agent_ip": agent_ip, "command_key": command_key, "error": str(e)}
 
 
 # ============================================================
