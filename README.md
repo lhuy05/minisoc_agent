@@ -1,6 +1,6 @@
 # Mini-SOC AI Agent
 
-Hệ thống Mini-SOC tự động theo dõi cảnh báo từ **Wazuh** (`alerts.json`), thu thập ngữ cảnh bằng Python, gửi cho **LLM** phân tích và thông báo qua **Telegram**. Alert từ Wazuh level 12 trở lên có IP mục tiêu hợp lệ và không nằm trong whitelist sẽ được tự động block bằng `nftables`; admin vẫn có thể unblock qua Telegram.
+Hệ thống Mini-SOC tự động theo dõi cảnh báo từ **Wazuh** (`alerts.json`), thu thập ngữ cảnh bằng Python, gửi cho **AI Agent** phân tích và thông báo qua **Telegram**. Alert từ Wazuh level 12 trở lên có IP mục tiêu hợp lệ và không nằm trong whitelist sẽ được tự động block bằng `nftables`; admin vẫn có thể unblock qua Telegram.
 
 ---
 
@@ -8,13 +8,13 @@ Hệ thống Mini-SOC tự động theo dõi cảnh báo từ **Wazuh** (`alerts
 
 ```text
 [Wazuh alerts.json]
-       │ (1. Tail realtime & lọc level >= min_level, chống trùng 60s)
+       │ (1. Tail realtime & lọc level >= min_level, dedup alert_id 60s)
        ▼
     main.py
-       │ (2. Python kiểm tra whitelist, gọi AI và áp dụng policy auto-block)
+       │ (2. Python áp dụng cooldown theo IP + nhóm alert và gọi AI)
        ▼
-    tools.py (check_ip_whitelist, query_recent_logs, query_detail_logs)
-       │ (3. LLM chủ động gọi tool tra cứu chỉ đọc, Python hậu kiểm an toàn)
+    tools.py (whitelist, log, SSH read-only)
+       │ (3. Agent chủ động tra cứu; Python xác minh whitelist/IP trước khi block)
        ▼
   llm_client.py
        │ (4. Xuất kết quả)
@@ -33,7 +33,7 @@ Hệ thống Mini-SOC tự động theo dõi cảnh báo từ **Wazuh** (`alerts
 | :--- | :--- |
 | `main.py` | Theo dõi `alerts.json`, lọc/deduplicate alert và tự block khi thỏa policy `auto_block`. |
 | `tools.py` | Các hàm kiểm tra hệ thống: kiểm tra whitelist/CIDR (`check_ip_whitelist`), truy vấn log gần đây (`query_recent_logs`) và đọc lịch sử chi tiết (`query_detail_logs`). |
-| `llm_client.py` | Trích xuất IP nguồn, cung cấp vòng function-calling tối đa 10 lần gọi tool chỉ đọc cho mỗi lượt, phân tích alert (`run_agent`) và xử lý câu hỏi/yêu cầu từ admin qua Telegram (`handle_admin_query`). LLM không có tool thực thi block. |
+| `llm_client.py` | Trích xuất IP nguồn/đích, cung cấp vòng function-calling tối đa 10 lần gọi tool chỉ đọc cho mỗi lượt, phân tích alert (`run_agent`) và xử lý câu hỏi/yêu cầu tự nhiên từ admin qua Telegram (`handle_admin_query`). LLM không có tool thực thi block; mọi quyết định block/unblock đều qua Python và `nftables`. |
 | `notifier.py` | In cảnh báo ra console, ghi log chi tiết JSON (`agent_detail.log`) và gửi thông báo kèm nút bấm tương tác về Telegram. |
 | `responder.py` | Lắng nghe lệnh Telegram, thực thi block/unblock IP bằng `nftables` và ghi log hành động (`agent_actions.log`). |
 | `config_loader.py` | Đọc `config.yaml` và tự động nạp các secret từ file `.env` / biến môi trường. |
@@ -48,6 +48,8 @@ Hệ thống Mini-SOC tự động theo dõi cảnh báo từ **Wazuh** (`alerts
 - Hệ điều hành Linux (Gateway/Server chạy Wazuh Manager, có lệnh `nft` của `nftables`).
 - Python 3.10+.
 - Quyền đọc file `/var/ossec/logs/alerts/alerts.json`, quyền ghi `/var/log/mini-soc/`, và quyền chạy `nft` (thường chạy dưới quyền `root` hoặc user có `CAP_NET_ADMIN`).
+- Token Telegram Bot và chat ID nếu muốn nhận cảnh báo hoặc điều khiển qua Telegram.
+- Tài khoản/endpoint DeepSeek tương thích OpenAI được cấu hình trong `llm.base_url`.
 
 ---
 
@@ -80,6 +82,8 @@ Chỉnh sửa các thông số phù hợp với hệ thống của bạn trong `
 - `auto_block.min_wazuh_level`: Ngưỡng Wazuh để tự block (mặc định `12`, tương ứng HIGH/CRITICAL).
 - `auto_block.auth_failure_min_level`: Ngưỡng riêng cho alert đăng nhập thất bại/brute-force (mặc định `10`); IP nguồn hợp lệ, không nằm trong whitelist và được AI xác minh sẽ được block ngay sau khi phân tích alert. Các nhóm alert khác vẫn dùng `min_wazuh_level`.
 - `whitelist`: Danh sách IP hoặc subnet CIDR (ví dụ `192.168.1.0/24`) không bao giờ bị chặn.
+- `wazuh.ignore_rules`: Danh sách rule ID cần bỏ qua.
+- `wazuh.ignore_groups`: Danh sách nhóm rule cần bỏ qua.
 - `logging`: Đường dẫn `detail_log` và `action_log`.
 - `nftables`: Cấu hình bảng/chain `nftables`.
 
@@ -106,7 +110,11 @@ Bot chỉ phản hồi đúng `TELEGRAM_CHAT_ID` đã cấu hình:
 - **Gửi lệnh trực tiếp:**
   - `/help` hoặc `/start`: Xem hướng dẫn nhanh.
   - `/block <ip>`: Kiểm tra IP hợp lệ + whitelist rồi thực thi chặn ngay qua `nftables`.
+  - `/block-src <ip>`: Chặn IP nguồn trên các chain đã cấu hình trong `nftables.chains`.
+  - `/block-dst <ip>`: Chặn IP đích/C2 trên các chain trong `nftables.destination_chains`.
   - `/unblock <ip>`: Gỡ các rule block do Mini-SOC tạo cho IP đó.
+  - `/unblock-src <ip>`: Chỉ gỡ rule block IP nguồn do Mini-SOC tạo.
+  - `/unblock-dst <ip>`: Chỉ gỡ rule block IP đích do Mini-SOC tạo.
   - `/detail [ip hoặc alert_id]`: Xem tối đa 3 bản ghi phân tích chi tiết gần nhất từ `agent_detail.log` (bỏ trống tham số để xem 3 bản ghi mới nhất).
 - **Nhắn tin tự nhiên:**
   - Ví dụ: *"Kiểm tra giúp tôi IP 1.2.3.4"*, *"Lịch sử alert gần đây thế nào?"*, *"Block giúp tôi IP 1.2.3.4"*.
