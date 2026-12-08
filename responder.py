@@ -12,8 +12,16 @@ import requests
 
 from config_loader import load_config
 from llm_client import handle_admin_query
-from notifier import write_action_log
-from tools import check_ip_whitelist, query_detail_logs
+from notifier import (
+    consume_response_action,
+    register_response_action,
+    write_action_log,
+)
+from tools import (
+    check_ip_whitelist,
+    query_detail_logs,
+    run_remote_response_action,
+)
 
 
 _NFTABLES_RULE_COMMENT = "mini-soc-managed"
@@ -234,6 +242,26 @@ class TelegramResponder:
         tg = cfg["telegram"]
         self.bot_token = tg["bot_token"]
         self.chat_id = str(tg["chat_id"])
+        admin_user_ids = tg.get("admin_user_ids", [])
+        if not isinstance(admin_user_ids, list):
+            raise ValueError("telegram.admin_user_ids phải là danh sách")
+        self.admin_user_ids = {str(user_id) for user_id in admin_user_ids}
+        if (
+            not self.admin_user_ids
+            and re.fullmatch(r"[0-9]+", self.chat_id)
+            and int(self.chat_id) > 0
+        ):
+            self.admin_user_ids.add(self.chat_id)
+        response_actions = cfg.get("response_actions", {})
+        if (
+            isinstance(response_actions, dict)
+            and response_actions.get("enabled") is True
+            and not self.admin_user_ids
+        ):
+            print(
+                "[Responder] Thao tác tiến trình/thư mục bị khóa: "
+                "chưa cấu hình telegram.admin_user_ids"
+            )
         self.last_update_id = 0
         self._running = False
         self._thread = None
@@ -309,6 +337,17 @@ class TelegramResponder:
         # Trả lời callback để nút không bị loading mãi
         self._answer_callback(callback_id)
 
+        if data.startswith(("resp:", "resp-confirm:", "resp-cancel:")):
+            if not self._is_response_admin(callback):
+                self._send_reply(
+                    "Từ chối thao tác: Telegram user ID không nằm trong "
+                    "telegram.admin_user_ids.",
+                    parse_mode=None,
+                )
+                return
+            self._handle_response_callback(data)
+            return
+
         block_callbacks = {
             "block": "source",
             "block-src": "source",
@@ -335,6 +374,101 @@ class TelegramResponder:
             src_ip = data.split(":", 1)[1]
             print(f"\n[Responder] Admin bỏ qua alert từ IP: {src_ip}")
             write_action_log("ignore", src_ip, True, "Admin chọn bỏ qua")
+
+    def _is_response_admin(self, callback: dict) -> bool:
+        user_id = callback.get("from", {}).get("id")
+        return user_id is not None and str(user_id) in self.admin_user_ids
+
+    def _handle_response_callback(self, data: str):
+        prefix, _, token = data.partition(":")
+        if not token:
+            self._send_reply("Yêu cầu thao tác không hợp lệ.", parse_mode=None)
+            return
+
+        if prefix == "resp":
+            token, separator, requested_kind = token.partition(":")
+            if not separator:
+                self._send_reply("Yêu cầu thao tác không hợp lệ.", parse_mode=None)
+                return
+            action = consume_response_action(token)
+            expected_action = {
+                "process": "terminate_process",
+                "directory": "delete_directory",
+            }.get(requested_kind)
+            if not action or action.get("action") != expected_action:
+                self._send_reply(
+                    "Yêu cầu đã hết hạn hoặc không hợp lệ. Hãy dùng cảnh báo mới nhất.",
+                    parse_mode=None,
+                )
+                return
+
+            confirm_token = register_response_action(action)
+            if expected_action == "terminate_process":
+                description = (
+                    f"dừng PID {action['pid']} "
+                    f"({action['executable']}) trên {action['agent_ip']}"
+                )
+            else:
+                description = (
+                    f"xóa vĩnh viễn thư mục {action['path']} "
+                    f"trên {action['agent_ip']}"
+                )
+            self._send_reply(
+                f"Xác nhận lần cuối: {description}?\n"
+                "Dừng tiến trình chỉ gửi SIGTERM. Xóa thư mục sẽ xóa toàn bộ "
+                "nội dung bên trong.",
+                reply_markup={
+                    "inline_keyboard": [[
+                        {
+                            "text": "✅ Xác nhận",
+                            "callback_data": f"resp-confirm:{confirm_token}",
+                        },
+                        {
+                            "text": "❌ Hủy",
+                            "callback_data": f"resp-cancel:{confirm_token}",
+                        },
+                    ]]
+                },
+                parse_mode=None,
+            )
+            return
+
+        action = consume_response_action(token)
+        if not action:
+            self._send_reply(
+                "Yêu cầu đã hết hạn hoặc đã được sử dụng.",
+                parse_mode=None,
+            )
+            return
+
+        if prefix == "resp-cancel":
+            self._send_reply("Đã hủy thao tác; không có thay đổi nào được thực hiện.")
+            return
+
+        if prefix != "resp-confirm":
+            self._send_reply("Yêu cầu thao tác không hợp lệ.", parse_mode=None)
+            return
+
+        action_name = action["action"]
+        success, message = run_remote_response_action(
+            action["agent_ip"],
+            action_name,
+            pid=action.get("pid", ""),
+            executable=action.get("executable", ""),
+            path=action.get("path", ""),
+        )
+        subject = (
+            f"{action['agent_ip']} PID {action.get('pid')}"
+            if action_name == "terminate_process"
+            else f"{action['agent_ip']} {action.get('path')}"
+        )
+        try:
+            write_action_log(action_name, subject, success, message)
+        except OSError as e:
+            print(f"[Responder] Không ghi được agent_actions.log: {e}")
+            message += f" (Không ghi được agent_actions.log: {e})"
+        status = "✅ Thành công" if success else "❌ Thất bại"
+        self._send_reply(f"{status}: {message}", parse_mode=None)
 
     def _handle_text_message(self, text: str):
         """Xử lý lệnh (/block, /detail, /help) hoặc câu hỏi tự nhiên cho AI Agent."""

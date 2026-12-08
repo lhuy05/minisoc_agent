@@ -24,21 +24,30 @@ auto_block:
   min_wazuh_level: 12               # HIGH/CRITICAL; whitelist và IP hợp lệ vẫn bắt buộc
   auth_failure_min_level: 10        # Tự block alert brute-force trước khi có đăng nhập thành công
 
-# --- Telegram (bot_token & chat_id được nạp từ TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID / file .env) ---
-telegram: {}
+# --- Telegram (bot_token & chat_id được nạp từ biến môi trường / file .env) ---
+telegram:
+  admin_user_ids: []                # Để trống: tự dùng chat_id nếu là chat riêng; chat nhóm cần user ID riêng
+
+# --- Hành động ứng phó trên agent (luôn cần admin xác nhận 2 bước qua Telegram) ---
+response_actions:
+  enabled: true
+  allowed_directories:              # Chỉ cho phép xóa thư mục con trong các thư mục này
+    - "/tmp"
+    - "/var/tmp"
+    - "/dev/shm"
 
 # --- Whitelist IPs (không bao giờ block) ---
 whitelist:
   - "127.0.0.1"       # local host
   - "192.168.147.172"   # Gateway chính nó 
   - "8.8.8.8"         # DNS
-
+  - "10.0.0.130"
 # --- File log chi tiết ---
 logging:
   detail_log: "/var/log/mini-soc/agent_detail.log"
   action_log: "/var/log/mini-soc/agent_actions.log"
 
-# --- SSH để chạy lệnh đọc-only trên máy agent ---
+# --- SSH để đọc thông tin và chạy ứng phó đã được admin xác nhận trên agent ---
 ssh:
   key_path: "/home/lhuy/.ssh/id_ed25519"   # SSH private key dành riêng cho Mini-SOC (quyền tối thiểu)
   user:  "victim"                           # User SSH trên máy agent

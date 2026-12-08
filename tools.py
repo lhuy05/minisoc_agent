@@ -1,12 +1,14 @@
 """
-tools.py — Các tool cho Python gọi để thu thập thêm thông tin
+tools.py — Công cụ thu thập thông tin và ứng phó trên agent qua SSH
 """
 
 import ipaddress
 import json
 import re
+import shlex
 import subprocess
 from datetime import datetime, timedelta
+from pathlib import PurePosixPath
 from urllib.parse import urlparse
 
 from config_loader import load_config
@@ -32,6 +34,101 @@ _SSH_ALLOWED_COMMANDS = {
     "recent_auth":   "tail -n 50 /var/log/auth.log 2>/dev/null || tail -n 50 /var/log/secure 2>/dev/null",
     "startup_items": "ls -la /etc/init.d/ /etc/systemd/system/ 2>/dev/null | head -50",
 }
+
+
+def _nested_value(value: dict, path: tuple[str, ...]):
+    for key in path:
+        if not isinstance(value, dict):
+            return None
+        value = value.get(key)
+    return value
+
+
+def _absolute_linux_path(value) -> str | None:
+    if not isinstance(value, str) or "\x00" in value:
+        return None
+    path = PurePosixPath(value)
+    if not path.is_absolute() or ".." in path.parts:
+        return None
+    return str(path)
+
+
+def extract_response_targets(alert: dict) -> dict:
+    """Extract process targets only from explicit Wazuh alert fields."""
+    pid_paths = (
+        ("data", "audit", "pid"),
+        ("data", "audit", "process", "pid"),
+        ("data", "process", "pid"),
+        ("process", "pid"),
+        ("data", "pid"),
+    )
+    pid = next(
+        (
+            str(value)
+            for path in pid_paths
+            if (value := _nested_value(alert, path)) is not None
+            and re.fullmatch(r"\d{1,7}", str(value))
+            and int(value) > 1
+        ),
+        None,
+    )
+
+    executable_paths = (
+        ("data", "audit", "exe"),
+        ("data", "audit", "process", "exe"),
+        ("data", "process", "executable"),
+        ("data", "process", "exe"),
+        ("process", "executable"),
+        ("data", "audit", "execve", "exe"),
+        ("data", "audit", "execve", "a0"),
+    )
+    executable = next(
+        (
+            path
+            for field in executable_paths
+            if (path := _absolute_linux_path(_nested_value(alert, field)))
+        ),
+        None,
+    )
+
+    directory_paths = (
+        ("data", "file", "directory"),
+        ("data", "process", "cwd"),
+        ("data", "audit", "cwd"),
+        ("data", "syscheck", "path"),
+        ("syscheck", "path"),
+        ("data", "file", "path"),
+    )
+    directories = []
+    for field in directory_paths:
+        candidate = _absolute_linux_path(_nested_value(alert, field))
+        if candidate:
+            if field not in directory_paths[:3]:
+                candidate = str(PurePosixPath(candidate).parent)
+            directories.append(candidate)
+    if executable:
+        directories.append(str(PurePosixPath(executable).parent))
+
+    return {
+        "pid": pid,
+        "executable": executable,
+        "directories": list(dict.fromkeys(directories)),
+    }
+
+
+def is_allowed_response_directory(path: str, allowed_directories: list) -> bool:
+    """Allow only a strict child of a configured absolute Linux directory."""
+    target = _absolute_linux_path(path)
+    if not target:
+        return False
+
+    for configured_root in allowed_directories:
+        root = _absolute_linux_path(configured_root)
+        if not root or root == "/":
+            continue
+        if target != root and target.startswith(root.rstrip("/") + "/"):
+            return True
+    return False
 
 
 def run_remote_command(agent_ip: str, command_key: str, pid: str = "") -> dict:
@@ -127,6 +224,130 @@ def run_remote_command(agent_ip: str, command_key: str, pid: str = "") -> dict:
         return {"error": "Không tìm thấy lệnh ssh trên hệ thống"}
     except Exception as e:
         return {"agent_ip": agent_ip, "command_key": command_key, "error": str(e)}
+
+
+def run_remote_response_action(
+    agent_ip: str,
+    action: str,
+    pid: str = "",
+    executable: str = "",
+    path: str = "",
+) -> tuple[bool, str]:
+    """Run a narrowly validated, admin-confirmed process or directory action."""
+    try:
+        agent_ip = str(ipaddress.ip_address(agent_ip))
+    except (TypeError, ValueError):
+        return False, f"IP không hợp lệ: {agent_ip}"
+
+    cfg = load_config()
+    policy = cfg.get("response_actions", {})
+    if not isinstance(policy, dict) or policy.get("enabled") is not True:
+        return False, "Thao tác tiến trình/thư mục đang bị tắt trong cấu hình"
+
+    allowed_directories = policy.get("allowed_directories", [])
+    if not isinstance(allowed_directories, list):
+        return False, "response_actions.allowed_directories phải là danh sách"
+    normalized_roots = [_absolute_linux_path(root) for root in allowed_directories]
+    if any(root is None for root in normalized_roots):
+        return False, "Mọi response_actions.allowed_directories phải là đường dẫn tuyệt đối hợp lệ"
+    allowed_directories = normalized_roots
+
+    if action == "terminate_process":
+        if not re.fullmatch(r"\d{1,7}", str(pid)) or int(pid) <= 1:
+            return False, "PID không hợp lệ hoặc thuộc tiến trình hệ thống"
+        executable = _absolute_linux_path(executable)
+        if not executable:
+            return False, "Thiếu đường dẫn executable tuyệt đối để xác minh PID"
+        action_args = [str(pid), executable, "", json.dumps(allowed_directories)]
+        action_label = f"dừng tiến trình PID {pid}"
+    elif action == "delete_directory":
+        path = _absolute_linux_path(path)
+        if not path or not is_allowed_response_directory(path, allowed_directories):
+            return False, "Thư mục nằm ngoài các thư mục được phép hoặc đường dẫn không hợp lệ"
+        action_args = ["", "", path, json.dumps(allowed_directories)]
+        action_label = f"xóa thư mục {path}"
+    else:
+        return False, f"Thao tác không được phép: {action}"
+
+    ssh_cfg = cfg.get("ssh", {})
+    if not isinstance(ssh_cfg, dict):
+        return False, "ssh phải là một object/map"
+    key_path = ssh_cfg.get("key_path", "")
+    ssh_user = ssh_cfg.get("user", "root")
+    try:
+        timeout = int(ssh_cfg.get("timeout", 15))
+    except (TypeError, ValueError):
+        return False, "ssh.timeout phải là số nguyên"
+    if timeout <= 0:
+        return False, "ssh.timeout phải lớn hơn 0"
+    if not isinstance(key_path, str) or not key_path:
+        return False, "Chưa cấu hình ssh.key_path trong config.yaml"
+    if not isinstance(ssh_user, str) or not ssh_user:
+        return False, "ssh.user phải là chuỗi không rỗng"
+
+    remote_script = (
+        "import json, os, shutil, signal, sys\n"
+        "action, pid, expected_exe, target, roots_json = sys.argv[1:]\n"
+        "roots = json.loads(roots_json)\n"
+        "if action == 'terminate_process':\n"
+        "    if not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal'):\n"
+        "        raise RuntimeError('Linux pidfd không được hỗ trợ; từ chối dừng tiến trình')\n"
+        "    pidfd = os.pidfd_open(int(pid), 0)\n"
+        "    try:\n"
+        "        actual_exe = os.path.realpath('/proc/' + pid + '/exe')\n"
+        "        if actual_exe != os.path.realpath(expected_exe):\n"
+        "            raise RuntimeError('Executable của PID đã thay đổi; từ chối thao tác')\n"
+        "        signal.pidfd_send_signal(pidfd, signal.SIGTERM)\n"
+        "    finally:\n"
+        "        os.close(pidfd)\n"
+        "    print('Đã gửi SIGTERM tới tiến trình đã xác minh')\n"
+        "elif action == 'delete_directory':\n"
+        "    real_target = os.path.realpath(target)\n"
+        "    real_roots = [os.path.realpath(root) for root in roots]\n"
+        "    if os.path.islink(target) or real_target != os.path.abspath(target):\n"
+        "        raise RuntimeError('Đường dẫn là symlink hoặc không chuẩn hóa; từ chối xóa')\n"
+        "    if not any(real_target.startswith(root.rstrip('/') + '/') for root in real_roots if root != '/'):\n"
+        "        raise RuntimeError('Thư mục nằm ngoài allowlist')\n"
+        "    if not os.path.isdir(real_target) or real_target in real_roots:\n"
+        "        raise RuntimeError('Đích không phải thư mục con hợp lệ')\n"
+        "    shutil.rmtree(real_target)\n"
+        "    print('Đã xóa thư mục được xác nhận')\n"
+        "else:\n"
+        "    raise RuntimeError('Thao tác không được phép')\n"
+    )
+    remote_command = " ".join(
+        shlex.quote(part)
+        for part in [
+            "python3", "-c", remote_script,
+            action, *action_args,
+        ]
+    )
+    ssh_cmd = [
+        "ssh",
+        "-i", key_path,
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "ConnectTimeout=10",
+        "-o", "BatchMode=yes",
+        f"{ssh_user}@{agent_ip}",
+        remote_command,
+    ]
+
+    try:
+        result = subprocess.run(
+            ssh_cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"SSH timeout sau {timeout}s khi {action_label}"
+    except OSError as e:
+        return False, f"Không chạy được SSH: {e}"
+
+    output = result.stdout.strip()
+    if result.returncode != 0:
+        return False, result.stderr.strip() or output or f"SSH thoát với mã lỗi {result.returncode}"
+    return True, output or f"Đã thực hiện: {action_label}"
 
 
 # ============================================================

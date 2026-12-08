@@ -124,6 +124,8 @@ Quy tắc bắt buộc:
 - Đề xuất block chỉ áp dụng cho BLOCK TARGET IP và BLOCK DIRECTION được cung cấp; không đổi hướng hoặc thay IP mục tiêu
 - Với outbound beacon/C2, thường ưu tiên block IP đích/C2 và cách ly máy nạn nhân; không coi IP máy nạn nhân là hacker hoặc mục tiêu block mặc định
 - Khi alert liên quan đến tiến trình hoặc outbound/beacon, chủ động dùng run_remote_command để kiểm tra thực tế trên máy agent (ps_new, netstat, pid_detail...) trước khi kết luận — đây là dữ liệu quan sát, không phải hành động
+- Chỉ đặt recommend_process_response=true khi có bằng chứng đủ mạnh tiến trình là độc hại và alert chứa PID cùng executable cụ thể để đối chiếu; không suy đoán PID/đường dẫn, không đề xuất xóa thư mục ngoài bằng chứng
+- recommend_process_response chỉ yêu cầu admin xem xét thao tác; không được tự thực thi lệnh dừng tiến trình/xóa thư mục. Admin phải xác nhận riêng trong Telegram
 - Đề xuất phải bao gồm hành động điều tra/cô lập khi phù hợp: xác nhận tiến trình cha, command line, kết nối con, persistence, lưu bằng chứng/log, quét IOC; chỉ xóa file sau khi thu thập bằng chứng
 - Chỉ trả về JSON hợp lệ, không dùng Markdown/code fence hoặc thêm văn bản ngoài JSON
 - summary tối đa 2 câu; detail tối đa 3 gạch đầu dòng ngắn, không lặp lại toàn bộ lịch sử alert
@@ -140,6 +142,7 @@ Quy tắc bắt buộc:
     "summary": "Mô tả ngắn gọn tình huống (1-2 câu)",
     "is_whitelisted": true/false,
     "recommend_block": true/false,
+    "recommend_process_response": true/false,
     "recommendation": "Hành động đề xuất cụ thể",
     "detail": "Tối đa 3 gạch đầu dòng ngắn"
 }"""
@@ -198,6 +201,9 @@ def run_agent(alert: dict) -> dict:
         result["analysis_error"] = tool_loop_error
 
     analysis_failed = result.pop("_analysis_failed", False)
+    result["recommend_process_response"] = (
+        result.get("recommend_process_response") is True and not analysis_failed
+    )
     result["src_ip"] = src_ip
     result["endpoint_ip"] = endpoint_ip
     result["destination_ip"] = destination_ip
@@ -271,6 +277,7 @@ def run_agent(alert: dict) -> dict:
 
     if tool_loop_error:
         result["recommend_block"] = False
+        result["recommend_process_response"] = False
         result["detail"] = tool_loop_error
         result["recommendation"] = (
             f"AI chưa hoàn tất phân tích ({tool_loop_error}); không tự động block. "
@@ -719,6 +726,7 @@ def _parse_final_output(content: str, alert: dict) -> dict:
             result.setdefault("summary", "Không có tóm tắt")
             result.setdefault("is_whitelisted", False)
             result.setdefault("recommend_block", False)
+            result.setdefault("recommend_process_response", False)
             result.setdefault("recommendation", "Theo dõi thêm")
             result.setdefault("detail", content)
             return result
@@ -738,6 +746,7 @@ def _parse_final_output(content: str, alert: dict) -> dict:
         "summary": _fallback_summary(alert, is_whitelisted=False),
         "is_whitelisted": False,
         "recommend_block": False,
+        "recommend_process_response": False,
         "recommendation": "Kiểm tra thủ công",
         "detail": content,
         "_analysis_failed": True,

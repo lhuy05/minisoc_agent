@@ -105,7 +105,7 @@ class ToolCallLoopTests(unittest.TestCase):
             )
 
         self.assertEqual(content, "")
-        self.assertIn("giới hạn", error)
+        self.assertIn("ngân sách", error)
         self.assertEqual(dispatch.call_count, llm_client.MAX_TOOL_CALLS)
 
     @patch("llm_client._run_tool_call_loop")
@@ -127,7 +127,10 @@ class ToolCallLoopTests(unittest.TestCase):
         }
         check_whitelist.return_value = {"is_whitelisted": False}
         run_tool_loop.return_value = (
-            json.dumps({"recommend_block": True}),
+            json.dumps({
+                "recommend_block": True,
+                "recommend_process_response": True,
+            }),
             "tool call limit reached",
         )
         alert = {
@@ -138,6 +141,7 @@ class ToolCallLoopTests(unittest.TestCase):
         result = llm_client.run_agent(alert)
 
         self.assertFalse(result["recommend_block"])
+        self.assertFalse(result["recommend_process_response"])
         self.assertEqual(result["analysis_error"], "tool call limit reached")
         self.assertIn("không tự động block", result["recommendation"])
         openai_client.assert_called_once()
