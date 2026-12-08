@@ -15,6 +15,7 @@ from llm_client import handle_admin_query
 from notifier import (
     consume_response_action,
     register_response_action,
+    resolve_admin_user_ids,
     write_action_log,
 )
 from tools import (
@@ -242,16 +243,7 @@ class TelegramResponder:
         tg = cfg["telegram"]
         self.bot_token = tg["bot_token"]
         self.chat_id = str(tg["chat_id"])
-        admin_user_ids = tg.get("admin_user_ids", [])
-        if not isinstance(admin_user_ids, list):
-            raise ValueError("telegram.admin_user_ids phải là danh sách")
-        self.admin_user_ids = {str(user_id) for user_id in admin_user_ids}
-        if (
-            not self.admin_user_ids
-            and re.fullmatch(r"[0-9]+", self.chat_id)
-            and int(self.chat_id) > 0
-        ):
-            self.admin_user_ids.add(self.chat_id)
+        self.admin_user_ids = resolve_admin_user_ids(tg)
         response_actions = cfg.get("response_actions", {})
         if (
             isinstance(response_actions, dict)

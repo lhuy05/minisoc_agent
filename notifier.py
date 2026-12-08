@@ -5,6 +5,7 @@ notifier.py — In ra console, ghi file log chi tiết, gửi Telegram
 import json
 import ipaddress
 import os
+import re
 import secrets
 import requests
 import threading
@@ -37,6 +38,23 @@ SEVERITY_COLOR = {
 
 _RESPONSE_ACTION_TICKETS: dict[str, tuple[float, dict]] = {}
 _RESPONSE_ACTION_TICKETS_LOCK = threading.Lock()
+
+
+def resolve_admin_user_ids(telegram_config: dict) -> set[str]:
+    """Resolve configured admins, using a positive private chat ID as fallback."""
+    admin_user_ids = telegram_config.get("admin_user_ids", [])
+    if not isinstance(admin_user_ids, list):
+        raise ValueError("telegram.admin_user_ids phải là danh sách")
+
+    resolved_ids = {str(user_id) for user_id in admin_user_ids}
+    chat_id = str(telegram_config.get("chat_id", ""))
+    if (
+        not resolved_ids
+        and re.fullmatch(r"[0-9]+", chat_id)
+        and int(chat_id) > 0
+    ):
+        resolved_ids.add(chat_id)
+    return resolved_ids
 
 
 def register_response_action(action: dict) -> str:
@@ -242,7 +260,7 @@ def send_telegram(result: dict, raw_alert: dict | None = None):
         }
 
     response_policy = cfg.get("response_actions", {})
-    admin_user_ids = tg.get("admin_user_ids", [])
+    admin_user_ids = resolve_admin_user_ids(tg)
     targets = (
         extract_response_targets(raw_alert)
         if isinstance(raw_alert, dict)
@@ -269,7 +287,6 @@ def send_telegram(result: dict, raw_alert: dict | None = None):
         process_recommended
         and isinstance(response_policy, dict)
         and response_policy.get("enabled") is True
-        and isinstance(admin_user_ids, list)
         and admin_user_ids
         and isinstance(raw_alert, dict)
         and endpoint_ip not in (None, "", "unknown")

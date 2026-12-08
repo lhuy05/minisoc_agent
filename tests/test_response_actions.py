@@ -50,6 +50,45 @@ class ResponseTargetTests(unittest.TestCase):
 class ResponseActionNotificationTests(unittest.TestCase):
     @patch("notifier.requests.post")
     @patch("notifier.load_config")
+    def test_private_chat_fallback_displays_process_action_buttons(
+        self, load_config, post
+    ):
+        post.return_value = Mock(ok=True)
+        load_config.return_value = {
+            "telegram": {
+                "bot_token": "test-token",
+                "chat_id": "123456",
+                "admin_user_ids": [],
+            },
+            "response_actions": {
+                "enabled": True,
+                "allowed_directories": ["/tmp"],
+            },
+        }
+
+        notifier.send_telegram(
+            {
+                "endpoint_ip": "192.0.2.10",
+                "recommend_process_response": True,
+            },
+            {
+                "data": {
+                    "audit": {
+                        "pid": "4242",
+                        "exe": "/tmp/incident/malware",
+                    }
+                }
+            },
+        )
+
+        rows = json.loads(post.call_args.kwargs["json"]["reply_markup"])[
+            "inline_keyboard"
+        ]
+        callbacks = [button["callback_data"] for row in rows for button in row]
+        self.assertTrue(any(value.startswith("resp:") for value in callbacks))
+
+    @patch("notifier.requests.post")
+    @patch("notifier.load_config")
     def test_verified_target_gets_manual_block_and_ignore_without_ai_recommendation(
         self, load_config, post
     ):
